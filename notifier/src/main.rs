@@ -4,9 +4,11 @@ use async_nats::jetstream::stream::Stream;
 use async_nats::jetstream::Message;
 use axum::{routing::get, Router};
 use bluesky_utils::{bluesky_browseable_url, parse_created_at, parse_uri};
-use cached::proc_macro::cached;
 use futures::TryStreamExt;
 use lazy_static::lazy_static;
+use opentelemetry::trace::{Tracer, TracerProvider as _};
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use prometheus::{
     self, register_histogram, register_int_counter, register_int_gauge, Encoder, Histogram,
     IntCounter, IntGauge, TextEncoder,
@@ -21,6 +23,8 @@ use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, error, info, span, warn, Instrument, Level};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::Registry;
 use user_settings::{AllUserSettings, UserSettingsMap};
 mod fcm;
 use crate::fcm::FcmClient;
@@ -203,7 +207,10 @@ async fn get_bluesky_display_name_and_handle(
     let cache_key = format!("display_name.{}", did.replace(":", "_"));
 
     if let Some(cache) = cache.clone() {
-        debug!("Checking cache for handle for {:?}: Key: {:?}", did, cache_key);
+        debug!(
+            "Checking cache for handle for {:?}: Key: {:?}",
+            did, cache_key
+        );
         let cached = cache.get(&cache_key).await;
         if let Ok(cached) = cached {
             if let Some(cached) = cached {
@@ -213,7 +220,8 @@ async fn get_bluesky_display_name_and_handle(
                     error!("Error getting handle, corrupt cache: {}", msg);
                 } else {
                     debug!("Using cached handle for {:?}", did);
-                    let (display, handle): (String, String) = serde_json::from_str(&cached.unwrap()).unwrap();
+                    let (display, handle): (String, String) =
+                        serde_json::from_str(&cached.unwrap()).unwrap();
                     return Ok((display, handle));
                 }
             } else {
@@ -259,23 +267,26 @@ async fn get_bluesky_display_name_and_handle(
     let result = (display.to_string(), handle.to_string());
 
     if let Some(cache) = cache {
-        _ = cache.put(&cache_key, serde_json::to_string(&result).unwrap().into()).await;
+        _ = cache
+            .put(&cache_key, serde_json::to_string(&result).unwrap().into())
+            .await;
     }
 
     Ok(result)
 }
-
 
 async fn get_following(
     did: &str,
     client: Option<reqwest::Client>,
     cache: Option<Store>,
 ) -> Result<HashSet<String>, Box<dyn std::error::Error + Send + Sync>> {
-
     let cache_key = format!("following.{}", did.replace(":", "_"));
 
     if let Some(cache) = cache.clone() {
-        debug!("Checking cache for following for {:?}: Key: {:?}", did, cache_key);
+        debug!(
+            "Checking cache for following for {:?}: Key: {:?}",
+            did, cache_key
+        );
         let cached = cache.get(&cache_key).await;
         if let Ok(cached) = cached {
             if let Some(cached) = cached {
@@ -285,7 +296,8 @@ async fn get_following(
                     error!("Error getting following, corrupt cache: {}", msg);
                 } else {
                     debug!("Using cached following for {:?}", did);
-                    let following: HashSet<String> = serde_json::from_str(&cached.unwrap()).unwrap();
+                    let following: HashSet<String> =
+                        serde_json::from_str(&cached.unwrap()).unwrap();
                     return Ok(following);
                 }
             } else {
@@ -338,7 +350,12 @@ async fn get_following(
     debug!("Got following for {:?} in {:?}", did, duration);
 
     if let Some(cache) = cache {
-        _ = cache.put(&cache_key, serde_json::to_string(&following).unwrap().into()).await;
+        _ = cache
+            .put(
+                &cache_key,
+                serde_json::to_string(&following).unwrap().into(),
+            )
+            .await;
     }
 
     Ok(following)
@@ -433,13 +450,20 @@ async fn check_possible_recipient(
                     _ => return (possible_recipient, false),
                 };
                 let mut following = HashSet::new();
-                debug!("Checking if {:?} follows {:?}", possible_recipient, parent_poster_did);
+                debug!(
+                    "Checking if {:?} follows {:?}",
+                    possible_recipient, parent_poster_did
+                );
                 for bluesky_account_did in user_settings.accounts.iter() {
                     let new_following = retry
                         .retry(|| {
                             timeout(
                                 Duration::from_secs(60),
-                                get_following(bluesky_account_did, client.clone(), Some(cache.clone())),
+                                get_following(
+                                    bluesky_account_did,
+                                    client.clone(),
+                                    Some(cache.clone()),
+                                ),
                             )
                         })
                         .await;
@@ -559,12 +583,15 @@ async fn process_post(
     }
     info!("Interested listeners found: {:?}", fcm_recipients);
 
-
     let user_name = retry
         .retry(|| {
             timeout(
                 Duration::from_secs(60 * 1),
-                get_bluesky_display_name_and_handle(&poster_did, Some(client.clone()), Some(cache.clone())),
+                get_bluesky_display_name_and_handle(
+                    &poster_did,
+                    Some(client.clone()),
+                    Some(cache.clone()),
+                ),
             )
         })
         .await
@@ -625,7 +652,11 @@ async fn process_post(
                         .retry(|| {
                             timeout(
                                 Duration::from_secs(60 * 1),
-                                get_bluesky_display_name_and_handle(&source_did, Some(client.clone()), Some(cache.clone())),
+                                get_bluesky_display_name_and_handle(
+                                    &source_did,
+                                    Some(client.clone()),
+                                    Some(cache.clone()),
+                                ),
                             )
                         })
                         .await
@@ -678,7 +709,11 @@ async fn process_post(
         .retry(|| {
             timeout(
                 Duration::from_secs(60 * 1),
-                get_bluesky_display_name_and_handle(&source_post.did, Some(client.clone()), Some(cache.clone())),
+                get_bluesky_display_name_and_handle(
+                    &source_post.did,
+                    Some(client.clone()),
+                    Some(cache.clone()),
+                ),
             )
         })
         .await
@@ -829,14 +864,12 @@ async fn listen_to_posts(
                 let cache = cache.clone();
                 debug!("Spawning process_post");
                 async move {
-                    let result =
-                        timeout(
-                            Duration::from_secs(60 * 5),
-                            process_post(post, Some(message), user_settings, Some(fcm_client), cache).instrument(
-                                span!(Level::INFO, "process", post_id = post_id.as_str()),
-                            ),
-                        )
-                        .await;
+                    let result = timeout(
+                        Duration::from_secs(60 * 5),
+                        process_post(post, Some(message), user_settings, Some(fcm_client), cache)
+                            .instrument(span!(Level::INFO, "process", post_id = post_id.as_str())),
+                    )
+                    .await;
                     if result.is_err() {
                         error!("Processing timed out after 5 minutes: {:?}", result);
                     }
@@ -907,7 +940,7 @@ async fn metrics() -> String {
 }
 
 async fn _main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::fmt::init();
+    otlp_logger::init().await;
 
     TOKIO_ALIVE_TASKS.set(0);
     RECEIVED_MESSAGES_COUNTER.reset();
@@ -949,6 +982,7 @@ async fn _main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await;
     let cache = nats_js.get_key_value("bluenotify_cache").await.unwrap();
 
+
     let user_settings: SharedUserSettings =
         Arc::new(RwLock::new(AllUserSettings::new(HashMap::new())));
 
@@ -976,6 +1010,10 @@ async fn _main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     });
 
     tasks.join_all().await;
+
+    info!("Shutting down...");
+
+    otlp_logger::shutdown();
     Ok(())
 }
 
