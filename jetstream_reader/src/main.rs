@@ -12,7 +12,7 @@ use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use futures::TryStreamExt;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use lazy_static::lazy_static;
 use prometheus::{
     self, register_gauge, register_int_counter, Encoder, Gauge, IntCounter, TextEncoder,
@@ -28,6 +28,7 @@ use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tracing::debug;
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
@@ -494,10 +495,9 @@ async fn connect_and_listen(
     }
 
     info!("Connecting to {}", url);
-    let (ws_stream, _) = connect_async(&url).await.expect("Failed to connect");
-    let (_write, mut read) = ws_stream.split();
+    let (mut ws_stream, _) = connect_async(&url).await.expect("Failed to connect");
     loop {
-        let frame = timeout(Duration::from_secs(10), read.next()).await;
+        let frame = timeout(Duration::from_secs(10), ws_stream.next()).await;
 
         let frame = match frame {
             Ok(Some(Ok(frame))) => frame,
@@ -514,6 +514,21 @@ async fn connect_and_listen(
                 break;
             }
         };
+        if let Message::Close(reason) = &frame {
+            info!(?reason, "Jetstream WebSocket closed");
+            break;
+        }
+        if matches!(&frame, Message::Ping(_)) {
+            // Tungstenite queues the Pong when reading a Ping; flush it promptly.
+            if let Err(e) = ws_stream.flush().await {
+                error!("Error sending Jetstream Pong: {:?}", e);
+                break;
+            }
+            continue;
+        }
+        if !matches!(&frame, Message::Text(_) | Message::Binary(_)) {
+            continue;
+        }
         let text = String::from_utf8_lossy(&frame.into_data()).into_owned();
         if text.is_empty() {
             continue;
@@ -1025,4 +1040,55 @@ async fn metrics() -> String {
         .encode(&metric_families, &mut buffer)
         .expect("Failed to encode metrics");
     String::from_utf8(buffer).expect("Failed to convert metrics to string")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn flushes_automatic_pong_and_continues_reading_events() {
+        timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                socket
+                    .send(Message::Ping(b"heartbeat".to_vec().into()))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    socket.next().await.unwrap().unwrap(),
+                    Message::Pong(b"heartbeat".to_vec().into())
+                );
+                socket
+                    .send(Message::Pong(b"heartbeat".to_vec().into()))
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::text(r#"{"did":"did:plc:alice"}"#))
+                    .await
+                    .unwrap();
+                socket.close(None).await.unwrap();
+            });
+            let (mut client, _) = connect_async(format!("ws://{address}")).await.unwrap();
+            let ping = client.next().await.unwrap().unwrap();
+            assert!(matches!(ping, Message::Ping(_)));
+            client.flush().await.unwrap();
+            assert!(matches!(
+                client.next().await.unwrap().unwrap(),
+                Message::Pong(_)
+            ));
+            let event = client.next().await.unwrap().unwrap();
+            assert_eq!(event, Message::text(r#"{"did":"did:plc:alice"}"#));
+            assert!(matches!(
+                client.next().await.unwrap().unwrap(),
+                Message::Close(_)
+            ));
+            server.await.unwrap();
+        })
+        .await
+        .expect("WebSocket heartbeat test timed out");
+    }
 }
