@@ -20,12 +20,19 @@ jobs:
     if: ${{ contains(github.event_name, 'workflow_dispatch') || (github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     steps:
-      - name: Tailscale
-        uses: tailscale/github-action@v3
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
+      - name: Connect to NetBird
+        id: netbird
+        shell: bash
+        env:
+          NETBIRD_SETUP_KEY: ${{ secrets.NETBIRD_SETUP_KEY }}
+          NETBIRD_MANAGEMENT_URL: ${{ vars.NETBIRD_MANAGEMENT_URL || 'https://api.netbird.io:443' }}
+        run: |
+          : "${NETBIRD_SETUP_KEY:?NETBIRD_SETUP_KEY must be configured}"
+          curl -fsSL https://pkgs.netbird.io/install.sh | sh
+          sudo timeout 120 netbird up \
+            --setup-key "$NETBIRD_SETUP_KEY" \
+            --management-url "$NETBIRD_MANAGEMENT_URL" \
+            --hostname "ci-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}"
 
       - name: Configure SSH
         run: |
@@ -46,3 +53,10 @@ jobs:
 
       - name: Start the server
         run: ssh prod './update_services.sh'
+
+      - name: Disconnect from NetBird
+        if: ${{ always() && steps.netbird.outcome != 'skipped' }}
+        run: |
+          if command -v netbird >/dev/null 2>&1; then
+            sudo netbird down
+          fi
