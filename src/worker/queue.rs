@@ -15,7 +15,10 @@ use crate::Error;
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 10);
 
-/// Store a new post. Returns false if we already knew about it.
+/// Store a post, unless we already know about it. Returns whether it still has to be processed.
+///
+/// That includes posts that were stored before: an earlier attempt may have succeeded without us
+/// hearing back from the database.
 pub async fn enqueue(pool: &DBPool, post_id: &str, event: &str) -> Result<bool, Error> {
     with_timeout(async {
         let mut conn = pool.get().await?;
@@ -28,19 +31,35 @@ pub async fn enqueue(pool: &DBPool, post_id: &str, event: &str) -> Result<bool, 
             .on_conflict_do_nothing()
             .execute(&mut conn)
             .await?;
-        Ok(inserted > 0)
+        if inserted > 0 {
+            return Ok(true);
+        }
+        let is_pending = post_queue::table
+            .find(post_id)
+            .select(post_queue::completed_at.is_null())
+            .first::<bool>(&mut conn)
+            .await?;
+        Ok(is_pending)
     })
     .await
 }
 
-/// Mark a post as completed. Returns false if it already was, in which case the caller must
-/// not send its notifications.
-pub async fn complete(pool: &DBPool, post_id: &str) -> Result<bool, Error> {
+/// Mark a post as completed. Returns false if somebody else already did, in which case the caller
+/// must not send its notifications.
+///
+/// If this fails it may still have been completed. Trying again with the same `claim` returns true
+/// in that case.
+pub async fn complete(pool: &DBPool, post_id: &str, claim: i64) -> Result<bool, Error> {
     with_timeout(async {
         let mut conn = pool.get().await?;
         let updated = diesel::update(post_queue::table.find(post_id))
-            .filter(post_queue::completed_at.is_null())
+            .filter(
+                post_queue::completed_at
+                    .is_null()
+                    .or(post_queue::completed_by.is_not_distinct_from(claim)),
+            )
             .set((
+                post_queue::completed_by.eq(claim),
                 post_queue::completed_at.eq(Some(SerializableTimestamp::now())),
                 post_queue::event.eq(None::<String>),
             ))
@@ -100,12 +119,15 @@ mod tests {
         };
         let pool = db.pool();
         assert!(enqueue(&pool, "did:a:1", "{}").await.unwrap());
-        assert!(!enqueue(&pool, "did:a:1", "{}").await.unwrap());
+        // Still has to be processed
+        assert!(enqueue(&pool, "did:a:1", "{}").await.unwrap());
         assert!(enqueue(&pool, "did:a:2", "{\"b\":1}").await.unwrap());
         assert_eq!(pending(&pool).await.unwrap().len(), 2);
 
-        assert!(complete(&pool, "did:a:1").await.unwrap());
-        assert!(!complete(&pool, "did:a:1").await.unwrap());
+        assert!(complete(&pool, "did:a:1", 1).await.unwrap());
+        assert!(!complete(&pool, "did:a:1", 2).await.unwrap());
+        // Trying again, after not hearing back the first time
+        assert!(complete(&pool, "did:a:1", 1).await.unwrap());
         assert!(!enqueue(&pool, "did:a:1", "{}").await.unwrap());
         assert_eq!(
             pending(&pool).await.unwrap(),

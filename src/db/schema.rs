@@ -63,6 +63,7 @@ diesel::table! {
         event -> Nullable<Text>,
         received_at -> Timestamp,
         completed_at -> Nullable<Timestamp>,
+        completed_by -> Nullable<Int8>,
     }
 }
 

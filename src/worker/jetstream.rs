@@ -210,22 +210,22 @@ impl JetstreamListener {
         }
         HANDLED_MESSAGES_COUNTER.inc();
 
-        // Don't continue without having stored the post. If the database is down or stuck for long enough
+        // Don't continue without having stored the post. If the database is down for long enough
         // we'll get disconnected, and catch up from the last event once it's back.
         let post_id = post.post_id();
-        let is_new = loop {
+        let is_pending = loop {
             match queue::enqueue(&self.pool, &post_id, text).await {
-                Ok(is_new) => break is_new,
+                Ok(is_pending) => break is_pending,
                 Err(e) => {
                     error!("Error storing post {}: {:?}", post_id, e);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         };
-        if is_new {
+        if is_pending {
             self.notifier.clone().spawn_process(post);
         } else {
-            debug!("Already received post: {:?}", post_id);
+            debug!("Already completed post: {:?}", post_id);
         }
     }
 }
