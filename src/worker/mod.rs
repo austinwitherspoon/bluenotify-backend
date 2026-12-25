@@ -59,11 +59,16 @@ pub async fn run(settings_changed: Arc<Notify>, shutdown: CancellationToken) -> 
         Some(FcmClient::new(SERVICE_ACCOUNT_PATH).await?)
     };
 
+    let initial_cursor = env_var("JETSTREAM_INITIAL_CURSOR")
+        .map(|cursor| cursor.parse::<i64>())
+        .transpose()?;
+
     run_with(
         pool,
         listener_pool,
         fcm_client,
         jetstream::URLS.map(str::to_string).to_vec(),
+        initial_cursor,
         env_var("BIND_ADMIN").unwrap_or("0.0.0.0:8002".to_string()),
         settings_changed,
         shutdown,
@@ -76,11 +81,12 @@ async fn run_with(
     listener_pool: DBPool,
     fcm_client: Option<FcmClient>,
     jetstream_urls: Vec<String>,
+    initial_cursor: Option<i64>,
     admin_address: String,
     settings_changed: Arc<Notify>,
     shutdown: CancellationToken,
 ) -> Result<(), Error> {
-    let checkpoint = Arc::new(Checkpoint::load(pool.clone()).await?);
+    let checkpoint = Arc::new(Checkpoint::load(pool.clone(), initial_cursor).await?);
     let tracker = TaskTracker::new();
     let notifier = Arc::new(Notifier::new(
         pool.clone(),
@@ -259,6 +265,7 @@ mod tests {
             db.pool(),
             Some(FcmClient::for_tests(fcm_url).await),
             vec![jetstream_url],
+            None,
             "127.0.0.1:0".to_string(),
             Arc::new(Notify::new()),
             shutdown.clone(),
