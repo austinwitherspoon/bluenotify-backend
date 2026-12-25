@@ -33,9 +33,6 @@ use crate::db::{
 };
 use crate::Error;
 
-const MAX_NOTIFICATION_AGE: i64 = 30;
-const MAX_USER_NOTIFICATIONS: usize = 100;
-
 const NSFW_LABELS: [&str; 7] = [
     "!hide",
     "!warn",
@@ -768,49 +765,6 @@ async fn update_db_notifications(
             .await;
         if res.is_err() {
             error!("Error inserting notifications: {:?}", res);
-        }
-        // remove notifications older than 30 days
-        let res = diesel::delete(
-            notifications::table.filter(
-                notifications::dsl::created_at
-                    .lt(chrono::Utc::now().naive_utc()
-                        - chrono::Duration::days(MAX_NOTIFICATION_AGE)),
-            ),
-        )
-        .execute(&mut con)
-        .await;
-        if res.is_err() {
-            error!("Error deleting old notifications: {:?}", res);
-        }
-        for fcm_token in &fcm_recipients {
-            let notifications_inner = diesel::alias!(notifications as notifs_inner);
-
-            let result = diesel::delete(
-                notifications::table.filter(
-                    notifications::dsl::user_id.eq(fcm_token.clone()).and(
-                        notifications::dsl::id.ne_all(
-                            notifications_inner
-                                .select(notifications_inner.field(notifications::dsl::id))
-                                .filter(
-                                    notifications_inner
-                                        .field(notifications::dsl::user_id)
-                                        .eq(fcm_token.clone()),
-                                )
-                                .order_by(
-                                    notifications_inner
-                                        .field(notifications::dsl::created_at)
-                                        .desc(),
-                                )
-                                .limit(MAX_USER_NOTIFICATIONS as i64),
-                        ),
-                    ),
-                ),
-            )
-            .execute(&mut con)
-            .await;
-            if result.is_err() {
-                error!("Error deleting old notifications: {:?}", result);
-            }
         }
     }
 }

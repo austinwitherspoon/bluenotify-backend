@@ -1,0 +1,1 @@
+DROP INDEX idx_notifications_created_at;
