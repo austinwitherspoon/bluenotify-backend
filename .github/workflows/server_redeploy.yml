@@ -4,10 +4,7 @@ on:
   workflow_dispatch:
   workflow_run:
     workflows:
-        - Publish Notifier Docker Container
-        - Publish Web Server Docker Container
-        - Publish Jetstream Reader Docker Container
-        - Publish Firestore Reader Docker Container
+        - Publish Server Docker Container
     types:
       - completed
     branches:
@@ -52,7 +49,9 @@ jobs:
           SSH_HOST: ${{ secrets.MAIN_BLUENOTIFY_SERVER }}
 
       - name: Start the server
-        run: ssh prod './update_services.sh'
+        # Stop containers of services that no longer exist. They'd keep running otherwise, and could
+        # hold on to ports we need.
+        run: ssh prod 'COMPOSE_REMOVE_ORPHANS=true ./update_services.sh'
 
       - name: Disconnect from NetBird
         if: ${{ always() && steps.netbird.outcome != 'skipped' }}

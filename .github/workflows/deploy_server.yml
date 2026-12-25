@@ -1,0 +1,86 @@
+name: Publish Server Docker Container
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/deploy_server.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'migrations/**'
+  workflow_dispatch:
+
+
+jobs:
+  test_server:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
+    strategy:
+      matrix:
+        BUILD_TARGET: [release] # refers to a cargo profile
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Run tests in "${{ matrix.BUILD_TARGET }}" mode
+        run: cargo test --locked --profile ${{ matrix.BUILD_TARGET }}
+
+  publish_server:
+    name: Publish Server
+    runs-on: ubuntu-latest
+    needs: test_server
+    steps:
+      - name: Connect to NetBird
+        id: netbird
+        shell: bash
+        env:
+          NETBIRD_SETUP_KEY: ${{ secrets.NETBIRD_SETUP_KEY }}
+          NETBIRD_MANAGEMENT_URL: ${{ vars.NETBIRD_MANAGEMENT_URL || 'https://api.netbird.io:443' }}
+        run: |
+          : "${NETBIRD_SETUP_KEY:?NETBIRD_SETUP_KEY must be configured}"
+          curl -fsSL https://pkgs.netbird.io/install.sh | sh
+          sudo timeout 120 netbird up \
+            --setup-key "$NETBIRD_SETUP_KEY" \
+            --management-url "$NETBIRD_MANAGEMENT_URL" \
+            --hostname "ci-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          file: ./Dockerfile
+          push: true
+          tags: ${{ secrets.PRIVATE_DOCKER_REGISTRY }}/ci/blue_notify_server:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Disconnect from NetBird
+        if: ${{ always() && steps.netbird.outcome != 'skipped' }}
+        run: |
+          if command -v netbird >/dev/null 2>&1; then
+            sudo netbird down
+          fi
