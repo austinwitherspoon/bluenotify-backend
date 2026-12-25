@@ -65,6 +65,10 @@ while switching over, do this before the new server is deployed for the first ti
 4. Add it to `.env` as `JETSTREAM_INITIAL_CURSOR`. It's ignored once the new server saved its own
    position, so it can be removed at any time after that.
 
+The containers of the old servers have to be removed, as they use the same ports and would send the same
+notifications. The deploy workflow does that by setting `COMPOSE_REMOVE_ORPHANS`. When deploying by hand,
+use `docker compose up -d --remove-orphans`.
+
 ## Development
 
 Run the server using `cargo run`, or use `docker compose up` to start it together with Postgres.
