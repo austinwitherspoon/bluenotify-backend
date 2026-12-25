@@ -21,6 +21,7 @@ services:
     environment:
       - BIND_WEB=0.0.0.0:8000
       - BIND_ADMIN=0.0.0.0:8002
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-1}
       - MOCK=${MOCK}
       - RUST_LOG=info
       - RUST_BACKTRACE=1

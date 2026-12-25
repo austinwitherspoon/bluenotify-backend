@@ -17,7 +17,6 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tower_governor::key_extractor;
 use tower_governor::{governor::GovernorConfigBuilder, GovernorLayer};
 use tower_http::{classify::ServerErrorsFailureClass, trace::TraceLayer};
 use tracing::{debug, error, info, info_span, warn, Span};
@@ -28,8 +27,10 @@ use crate::db::{
     User, UserAccount, UserSetting,
 };
 
+mod client_ip;
 mod image;
 mod json;
+use client_ip::ClientIpKeyExtractor;
 use image::{image_client, proxy_post_image};
 use json::UserSettings;
 
@@ -518,10 +519,11 @@ fn router(
     prometheus_layer: PrometheusMetricLayer<'static>,
     metric_handle: PrometheusHandle,
     image_client: reqwest::Client,
+    trusted_proxies: usize,
 ) -> Router {
     let governor_conf = Arc::new(
         GovernorConfigBuilder::default()
-            .key_extractor(key_extractor::SmartIpKeyExtractor {})
+            .key_extractor(ClientIpKeyExtractor { trusted_proxies })
             .period(Duration::from_millis(200))
             .burst_size(10)
             .finish()
@@ -633,6 +635,10 @@ pub async fn run(
         Err(e) => error!("Error getting PG from pool: {:?}", e),
     }
 
+    let trusted_proxies = match crate::env_var("TRUSTED_PROXIES") {
+        Some(count) => count.parse::<usize>()?,
+        None => 1,
+    };
     let (prometheus_layer, metric_handle) = PrometheusMetricLayer::pair();
     let axum_app = router(
         pool,
@@ -640,6 +646,7 @@ pub async fn run(
         prometheus_layer,
         metric_handle,
         image_client()?,
+        trusted_proxies,
     );
 
     let addr = std::env::var("BIND_WEB")

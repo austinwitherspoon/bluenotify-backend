@@ -39,6 +39,7 @@ If either thread stops, the whole process exits so it can be restarted.
 | `DATABASE_URL` | Postgres URL. Required. |
 | `BIND_WEB` | Address of the web API, `0.0.0.0:8004` by default |
 | `BIND_ADMIN` | Address of the internal server, `0.0.0.0:8002` by default |
+| `TRUSTED_PROXIES` | How many reverse proxies are in front of the web API, `1` by default. Used to find the client's address for rate limiting: too low and all clients share one limit, too high and they can avoid it. Use `0` if there is none. |
 | `MOCK` | Set to `true` to not send any notifications |
 | `RUST_LOG` | Log filter, `info` by default |
 | `SENTRY_DSN` | Report errors to Sentry |
