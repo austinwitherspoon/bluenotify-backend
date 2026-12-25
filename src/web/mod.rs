@@ -30,7 +30,7 @@ use crate::db::{
 
 mod image;
 mod json;
-use image::proxy_post_image;
+use image::{image_client, proxy_post_image};
 use json::UserSettings;
 
 lazy_static! {
@@ -55,6 +55,7 @@ struct AxumState {
     /// Wakes the worker thread when the set of watched users may have changed
     settings_changed: Arc<Notify>,
     metric_handle: PrometheusHandle,
+    image_client: reqwest::Client,
 }
 
 async fn get_or_create_user(
@@ -512,6 +513,7 @@ fn router(
     settings_changed: Arc<Notify>,
     prometheus_layer: PrometheusMetricLayer<'static>,
     metric_handle: PrometheusHandle,
+    image_client: reqwest::Client,
 ) -> Router {
     let governor_conf = Arc::new(
         GovernorConfigBuilder::default()
@@ -555,6 +557,7 @@ fn router(
             pool,
             settings_changed,
             metric_handle,
+            image_client,
         })
         .layer(GovernorLayer {
             config: governor_conf,
@@ -627,7 +630,13 @@ pub async fn run(
     }
 
     let (prometheus_layer, metric_handle) = PrometheusMetricLayer::pair();
-    let axum_app = router(pool, settings_changed, prometheus_layer, metric_handle);
+    let axum_app = router(
+        pool,
+        settings_changed,
+        prometheus_layer,
+        metric_handle,
+        image_client()?,
+    );
 
     let addr = std::env::var("BIND_WEB")
         .unwrap_or("0.0.0.0:8004".to_string())

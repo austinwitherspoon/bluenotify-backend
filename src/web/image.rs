@@ -1,6 +1,6 @@
 //! Passes on images from the Bluesky CDN.
 
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use reqwest::redirect::Policy;
@@ -8,6 +8,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 use url::Url;
 
+use super::AxumState;
 use crate::Error;
 
 const IMAGE_HOST: &str = "cdn.bsky.app";
@@ -25,7 +26,9 @@ fn is_allowed(url: &Url) -> bool {
 }
 
 /// A client that only follows redirects within the CDN
-fn image_client() -> reqwest::Result<reqwest::Client> {
+///
+/// Share it between requests: creating one is slow, and it keeps connections open for reuse.
+pub fn image_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("BlueNotify Server")
         .timeout(IMAGE_TIMEOUT)
@@ -52,7 +55,10 @@ async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<V
 }
 
 #[axum::debug_handler]
-pub async fn proxy_post_image(Path(url): Path<String>) -> Result<Response, StatusCode> {
+pub async fn proxy_post_image(
+    State(AxumState { image_client, .. }): State<AxumState>,
+    Path(url): Path<String>,
+) -> Result<Response, StatusCode> {
     info!("Proxying image: {}", url);
 
     let url = Url::parse(&url).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -60,8 +66,7 @@ pub async fn proxy_post_image(Path(url): Path<String>) -> Result<Response, Statu
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let client = image_client().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let response = client
+    let response = image_client
         .get(url)
         .send()
         .await
