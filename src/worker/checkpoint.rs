@@ -24,6 +24,8 @@ pub struct Checkpoint {
     /// 0 if there is none yet
     current: AtomicI64,
     saved: AtomicI64,
+    /// Never save anything later than this
+    limit: AtomicI64,
 }
 
 impl Checkpoint {
@@ -49,6 +51,7 @@ impl Checkpoint {
             pool,
             current: AtomicI64::new(time_us),
             saved: AtomicI64::new(time_us),
+            limit: AtomicI64::new(i64::MAX),
         })
     }
 
@@ -61,8 +64,15 @@ impl Checkpoint {
         self.current.fetch_max(time_us, Ordering::Relaxed);
     }
 
+    /// Make sure the event at `time_us` is read again after a restart, because we have to stop
+    /// before being done with it.
+    pub fn replay_from(&self, time_us: i64) {
+        self.limit.fetch_min(time_us, Ordering::Relaxed);
+    }
+
     pub async fn save(&self) -> Result<(), Error> {
-        let time_us = AtomicI64::load(&self.current, Ordering::Relaxed);
+        let time_us = AtomicI64::load(&self.current, Ordering::Relaxed)
+            .min(AtomicI64::load(&self.limit, Ordering::Relaxed));
         if time_us == AtomicI64::load(&self.saved, Ordering::Relaxed) {
             return Ok(());
         }
@@ -124,6 +134,16 @@ mod tests {
         assert_eq!(
             Checkpoint::load(db.pool()).await.unwrap().get(),
             Some(1_739_074_582_960_892)
+        );
+
+        // An unfinished event moves it back, even if it was saved already
+        restarted.replay_from(1_739_074_582_960_000);
+        restarted.replay_from(1_739_074_582_960_500);
+        restarted.advance(1_739_074_582_970_000);
+        restarted.save().await.unwrap();
+        assert_eq!(
+            Checkpoint::load(db.pool()).await.unwrap().get(),
+            Some(1_739_074_582_960_000)
         );
     }
 }

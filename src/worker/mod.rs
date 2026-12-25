@@ -105,6 +105,7 @@ async fn run_with(
             checkpoint: checkpoint.clone(),
             pool,
             tracker: tracker.clone(),
+            shutdown: shutdown.clone(),
         }
         .listen_forever(),
     );

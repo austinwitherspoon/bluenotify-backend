@@ -6,13 +6,22 @@ use diesel_async::RunQueryDsl;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::future::Future;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::bluesky::{get_following, GetFollowsError};
 use crate::db::{account_follows, accounts, AccountFollow, DBPool};
 use crate::Error;
+
+/// How long to work on a follow event before giving up on that attempt. Looking up who somebody
+/// follows can take a few minutes, as we pause between requests.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(60 * 10);
+/// How long to keep trying to handle a follow event
+const GIVE_UP_AFTER: Duration = Duration::from_secs(60 * 60);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// One of our users followed or unfollowed somebody
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +53,10 @@ impl FollowEvent {
         match event["commit"]["operation"].as_str() {
             Some("create") => {
                 let record = FollowRecord::deserialize(&event["commit"]["record"])?;
+                if record.subject.contains('\0') {
+                    // Not valid, and Postgres could never store it
+                    return Err("Invalid subject".into());
+                }
                 Ok(FollowEvent::Follow {
                     did,
                     subject: record.subject,
@@ -195,13 +208,39 @@ pub async fn rescan_user_follows(did: String, pg_pool: DBPool) {
     };
 }
 
-/// Update our copy of the user's follows
-pub async fn handle_follow_event(event: FollowEvent, pool: DBPool) {
+/// Update our copy of the user's follows. Returns false if we had to stop for the shutdown before
+/// that was done.
+pub async fn handle_follow_event(
+    event: FollowEvent,
+    pool: DBPool,
+    shutdown: CancellationToken,
+) -> bool {
     info!("Handling follow event: {:?}", event);
-    // try forever until it works! We don't want to miss any follow updates
-    while let Err(e) = try_handle_follow_event(&event, &pool).await {
-        error!("Error handling follow event: {:?}", e);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    shutdown
+        .run_until_cancelled(retry_for_a_while(|| try_handle_follow_event(&event, &pool)))
+        .await
+        .is_some()
+}
+
+/// Try hard, as we don't want to miss any follow updates, but don't let an event that can never
+/// succeed keep us busy forever.
+async fn retry_for_a_while<F: Future<Output = Result<(), Error>>>(mut attempt: impl FnMut() -> F) {
+    let started = Instant::now();
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let result = timeout(ATTEMPT_TIMEOUT, attempt())
+            .await
+            .unwrap_or_else(|_| Err("Timed out".into()));
+        let Err(e) = result else {
+            return;
+        };
+        if started.elapsed() > GIVE_UP_AFTER {
+            error!("Error handling follow event, giving up: {:?}", e);
+            return;
+        }
+        error!("Error handling follow event, will try again: {:?}", e);
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
@@ -309,5 +348,51 @@ mod tests {
             }
         );
         assert!(FollowEvent::from_value(&json!({"did": "did:plc:a"})).is_err());
+        let mut invalid = follow;
+        invalid["commit"]["record"]["subject"] = json!("did:plc:b\0");
+        assert!(FollowEvent::from_value(&invalid).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_until_it_works_or_takes_too_long() {
+        let mut attempts = 0;
+        retry_for_a_while(|| {
+            attempts += 1;
+            let result = if attempts < 3 {
+                Err("failed".into())
+            } else {
+                Ok(())
+            };
+            async { result }
+        })
+        .await;
+        assert_eq!(attempts, 3);
+
+        let started = Instant::now();
+        retry_for_a_while(|| async { Err("failed".into()) }).await;
+        assert!(started.elapsed() > GIVE_UP_AFTER);
+
+        // Stuck instead of failing
+        retry_for_a_while(std::future::pending).await;
+    }
+
+    #[tokio::test]
+    async fn stops_for_the_shutdown() {
+        let manager = diesel_async::pooled_connection::AsyncDieselConnectionManager::new(
+            "postgres://127.0.0.1:1/none",
+        );
+        let pool = DBPool::builder(manager).build().unwrap();
+        let shutdown = CancellationToken::new();
+        let event = FollowEvent::Unfollow {
+            did: "did:plc:a".to_string(),
+        };
+        let task = tokio::spawn(handle_follow_event(event, pool, shutdown.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        shutdown.cancel();
+        assert!(!timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap());
     }
 }

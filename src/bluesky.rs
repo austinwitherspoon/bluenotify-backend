@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::{collections::HashSet, error::Error};
 use tracing::{debug, error, info, warn};
 
+/// How long a request to the Bluesky API may take
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub fn bluesky_browseable_url(handle: &str, rkey: &str, did: &str) -> String {
     let mut user = handle.to_string();
     if user == "handle.invalid" {
@@ -138,7 +141,13 @@ pub async fn get_following(
 ) -> Result<HashSet<String>, GetFollowsError> {
     info!("Getting following for {:?}", did);
     let start = chrono::Utc::now();
-    let client = client.unwrap_or_else(|| reqwest::Client::new());
+    let client = match client {
+        Some(client) => client,
+        None => reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(GetFollowsError::RequestError)?,
+    };
 
     // First check and make sure they have less than 10,000 following, otherwise ignore
     // since this will choke the post in our system
