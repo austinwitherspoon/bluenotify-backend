@@ -297,9 +297,9 @@ mod tests {
         .await
         .unwrap();
 
-        // The Jetstream replays an event we already dealt with
+        // The Jetstream replays an event we already dealt with, and one we're still working on
         let second = post_event("did:plc:poster", "second", now + 3);
-        let (url, sent) = run_until_sent(&db, vec![first, second], 2).await;
+        let (url, sent) = run_until_sent(&db, vec![first, interrupted, second], 2).await;
         let cursor = now + 1 - 5_000_000;
         assert!(url.ends_with(&format!("&cursor={cursor}")), "{url}");
         assert_eq!(sent, vec!["text of interrupted", "text of second"]);

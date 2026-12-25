@@ -14,6 +14,7 @@ use prometheus::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -407,8 +408,20 @@ async fn load_post_image(uri: &str, client: &reqwest::Client) -> Result<Option<S
     Ok(None)
 }
 
+/// Our right to send the notifications of a post
+struct Claim {
+    /// Identifies us in the queue
+    id: i64,
+    /// Whether we may have sent something already, so we have to stop there
+    is_used: AtomicBool,
+}
+
 /// Process a post once. Unless this returns an error, the post has been completed.
-async fn process_post(post: &JetstreamPost, notifier: &Notifier) -> Result<(), Error> {
+async fn process_post(
+    post: &JetstreamPost,
+    notifier: &Notifier,
+    claim: &Claim,
+) -> Result<(), Error> {
     let Notifier {
         client,
         cache,
@@ -499,7 +512,7 @@ async fn process_post(post: &JetstreamPost, notifier: &Notifier) -> Result<(), E
                 let Some(parent_poster_did) = parent_poster_did.clone() else {
                     warn!("Reply to an invalid post: {:?}", post);
                     drop(con);
-                    queue::complete(pg, &post.post_id()).await?;
+                    queue::complete(pg, &post.post_id(), claim.id).await?;
                     return Ok(());
                 };
 
@@ -571,7 +584,7 @@ async fn process_post(post: &JetstreamPost, notifier: &Notifier) -> Result<(), E
 
     if fcm_recipients.is_empty() {
         info!("No interested listeners for this post");
-        queue::complete(pg, &post.post_id()).await?;
+        queue::complete(pg, &post.post_id(), claim.id).await?;
         return Ok(());
     }
     info!("Interested listeners found: {:?}", fcm_recipients);
@@ -698,10 +711,11 @@ async fn process_post(post: &JetstreamPost, notifier: &Notifier) -> Result<(), E
 
     // Complete the post before sending anything: if we get interrupted it's better to miss a
     // notification than to send it twice.
-    if !queue::complete(pg, &post.post_id()).await? {
+    if !queue::complete(pg, &post.post_id(), claim.id).await? {
         info!("Post was already completed, not sending again.");
         return Ok(());
     }
+    claim.is_used.store(true, Ordering::Relaxed);
     NOTIFICATIONS_SENT_COUNTER.inc_by(fcm_recipients.len() as u64);
 
     let post_time = post.event_datetime();
@@ -948,6 +962,8 @@ pub struct Notifier {
     client: reqwest::Client,
     cache: ProfileCache,
     permits: Semaphore,
+    /// The ids of the posts being processed, including those waiting to be retried
+    in_progress: Mutex<HashSet<String>>,
     tracker: TaskTracker,
     shutdown: CancellationToken,
 }
@@ -968,6 +984,7 @@ impl Notifier {
                 PROFILE_CACHE_SECONDS,
             )),
             permits: Semaphore::new(MAX_CONCURRENT_POSTS),
+            in_progress: Mutex::default(),
             tracker,
             shutdown,
         }
@@ -982,38 +999,59 @@ impl Notifier {
                 Ok(post) => self.clone().spawn_process(post),
                 Err(e) => {
                     error!("Invalid event in queue for {}: {:?}", post_id, e);
-                    queue::complete(&self.pool, &post_id).await?;
+                    queue::complete(&self.pool, &post_id, rand::random()).await?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Process a post from the queue in the background
+    /// Process a post from the queue in the background, unless that's already happening
     pub fn spawn_process(self: Arc<Self>, post: JetstreamPost) {
+        let Some(in_progress) = InProgress::start(self.clone(), post.post_id()) else {
+            debug!("Already processing post: {:?}", post.post_id());
+            return;
+        };
         info!("Received post: {:?}", post);
         RECEIVED_MESSAGES_COUNTER.inc();
         let span = info_span!("process", post_id = post.post_id());
         let tracker = self.tracker.clone();
-        tracker.spawn(async move { self.process_until_completed(post).await }.instrument(span));
+        tracker.spawn(
+            async move {
+                let _in_progress = in_progress;
+                self.process_until_completed(post).await
+            }
+            .instrument(span),
+        );
         TOKIO_ALIVE_TASKS.set(Handle::current().metrics().num_alive_tasks() as i64);
     }
 
     async fn process_until_completed(&self, post: JetstreamPost) {
+        let claim = Claim {
+            id: rand::random(),
+            is_used: AtomicBool::new(false),
+        };
         loop {
             let result = if post.is_too_old() {
                 info!("Post is too old, ignoring");
-                queue::complete(&self.pool, &post.post_id())
+                queue::complete(&self.pool, &post.post_id(), claim.id)
                     .await
                     .map(|_| ())
             } else {
                 let _permit = self.permits.acquire().await;
-                timeout(PROCESS_TIMEOUT, process_post(&post, self))
+                timeout(PROCESS_TIMEOUT, process_post(&post, self, &claim))
                     .await
                     .unwrap_or_else(|_| Err("Processing timed out after 5 minutes".into()))
             };
             match result {
                 Ok(()) => return,
+                Err(e) if AtomicBool::load(&claim.is_used, Ordering::Relaxed) => {
+                    error!(
+                        "Error while sending notifications, not sending again: {}",
+                        e
+                    );
+                    return;
+                }
                 Err(e) if e.to_string().contains("Post not found.") => {
                     warn!("Post not found, will try again: {}", e)
                 }
@@ -1025,6 +1063,30 @@ impl Notifier {
                 _ = self.shutdown.cancelled() => return,
             }
         }
+    }
+}
+
+/// Keeps a post marked as in progress until it's dropped, even if processing it panics
+struct InProgress {
+    notifier: Arc<Notifier>,
+    post_id: String,
+}
+
+impl InProgress {
+    /// Returns None if the post is already in progress
+    fn start(notifier: Arc<Notifier>, post_id: String) -> Option<Self> {
+        let is_new = notifier.in_progress.lock().unwrap().insert(post_id.clone());
+        is_new.then_some(Self { notifier, post_id })
+    }
+}
+
+impl Drop for InProgress {
+    fn drop(&mut self) {
+        self.notifier
+            .in_progress
+            .lock()
+            .unwrap()
+            .remove(&self.post_id);
     }
 }
 
