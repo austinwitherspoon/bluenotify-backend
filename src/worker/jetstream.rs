@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
 
@@ -77,6 +78,7 @@ pub struct JetstreamListener {
     pub checkpoint: Arc<Checkpoint>,
     pub pool: DBPool,
     pub tracker: TaskTracker,
+    pub shutdown: CancellationToken,
 }
 
 impl JetstreamListener {
@@ -171,8 +173,16 @@ impl JetstreamListener {
         match raw["commit"]["collection"].as_str() {
             Some("app.bsky.graph.follow") if is_bluenotify => match FollowEvent::from_value(&raw) {
                 Ok(event) => {
-                    self.tracker
-                        .spawn(handle_follow_event(event, self.pool.clone()));
+                    let pool = self.pool.clone();
+                    let shutdown = self.shutdown.clone();
+                    let checkpoint = self.checkpoint.clone();
+                    let time_us = extract_time_us(text);
+                    self.tracker.spawn(async move {
+                        let is_done = handle_follow_event(event, pool, shutdown).await;
+                        if let (false, Some(time_us)) = (is_done, time_us) {
+                            checkpoint.replay_from(time_us);
+                        }
+                    });
                 }
                 Err(e) => error!("Error parsing follow event: {:?}", e),
             },
