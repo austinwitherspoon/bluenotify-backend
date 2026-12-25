@@ -8,7 +8,7 @@ use std::time::Duration;
 use tracing::{debug, error, info};
 
 use crate::db::timestamp::SerializableTimestamp;
-use crate::db::{jetstream_checkpoints, DBPool};
+use crate::db::{jetstream_checkpoints, with_timeout, DBPool};
 use crate::Error;
 
 const CHECKPOINT_KEY: &str = "default";
@@ -28,14 +28,17 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub async fn load(pool: DBPool) -> Result<Self, Error> {
-        let mut conn = pool.get().await?;
-        let time_us = jetstream_checkpoints::table
-            .find(CHECKPOINT_KEY)
-            .select(jetstream_checkpoints::time_us)
-            .first::<i64>(&mut conn)
-            .await
-            .optional()?;
-        drop(conn);
+        let time_us = with_timeout(async {
+            let mut conn = pool.get().await?;
+            let time_us = jetstream_checkpoints::table
+                .find(CHECKPOINT_KEY)
+                .select(jetstream_checkpoints::time_us)
+                .first::<i64>(&mut conn)
+                .await
+                .optional()?;
+            Ok(time_us)
+        })
+        .await?;
 
         match time_us {
             Some(time_us) => info!("Resuming jetstream from checkpoint {}", time_us),
@@ -67,14 +70,18 @@ impl Checkpoint {
             jetstream_checkpoints::time_us.eq(time_us),
             jetstream_checkpoints::updated_at.eq(SerializableTimestamp::now()),
         );
-        let mut conn = self.pool.get().await?;
-        diesel::insert_into(jetstream_checkpoints::table)
-            .values((jetstream_checkpoints::key.eq(CHECKPOINT_KEY), values))
-            .on_conflict(jetstream_checkpoints::key)
-            .do_update()
-            .set(values)
-            .execute(&mut conn)
-            .await?;
+        with_timeout(async {
+            let mut conn = self.pool.get().await?;
+            diesel::insert_into(jetstream_checkpoints::table)
+                .values((jetstream_checkpoints::key.eq(CHECKPOINT_KEY), values))
+                .on_conflict(jetstream_checkpoints::key)
+                .do_update()
+                .set(values)
+                .execute(&mut conn)
+                .await?;
+            Ok(())
+        })
+        .await?;
         self.saved.store(time_us, Ordering::Relaxed);
         debug!("Saved jetstream checkpoint {}", time_us);
         Ok(())

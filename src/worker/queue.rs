@@ -10,54 +10,63 @@ use tracing::error;
 
 use super::OLDEST_POST_AGE;
 use crate::db::timestamp::SerializableTimestamp;
-use crate::db::{post_queue, DBPool};
+use crate::db::{post_queue, with_timeout, DBPool};
 use crate::Error;
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 10);
 
 /// Store a new post. Returns false if we already knew about it.
 pub async fn enqueue(pool: &DBPool, post_id: &str, event: &str) -> Result<bool, Error> {
-    let mut conn = pool.get().await?;
-    let inserted = diesel::insert_into(post_queue::table)
-        .values((
-            post_queue::post_id.eq(post_id),
-            post_queue::event.eq(event),
-            post_queue::received_at.eq(SerializableTimestamp::now()),
-        ))
-        .on_conflict_do_nothing()
-        .execute(&mut conn)
-        .await?;
-    Ok(inserted > 0)
+    with_timeout(async {
+        let mut conn = pool.get().await?;
+        let inserted = diesel::insert_into(post_queue::table)
+            .values((
+                post_queue::post_id.eq(post_id),
+                post_queue::event.eq(event),
+                post_queue::received_at.eq(SerializableTimestamp::now()),
+            ))
+            .on_conflict_do_nothing()
+            .execute(&mut conn)
+            .await?;
+        Ok(inserted > 0)
+    })
+    .await
 }
 
 /// Mark a post as completed. Returns false if it already was, in which case the caller must
 /// not send its notifications.
 pub async fn complete(pool: &DBPool, post_id: &str) -> Result<bool, Error> {
-    let mut conn = pool.get().await?;
-    let updated = diesel::update(post_queue::table.find(post_id))
-        .filter(post_queue::completed_at.is_null())
-        .set((
-            post_queue::completed_at.eq(Some(SerializableTimestamp::now())),
-            post_queue::event.eq(None::<String>),
-        ))
-        .execute(&mut conn)
-        .await?;
-    Ok(updated > 0)
+    with_timeout(async {
+        let mut conn = pool.get().await?;
+        let updated = diesel::update(post_queue::table.find(post_id))
+            .filter(post_queue::completed_at.is_null())
+            .set((
+                post_queue::completed_at.eq(Some(SerializableTimestamp::now())),
+                post_queue::event.eq(None::<String>),
+            ))
+            .execute(&mut conn)
+            .await?;
+        Ok(updated > 0)
+    })
+    .await
 }
 
 /// The id and event of every post that isn't completed, oldest first.
 pub async fn pending(pool: &DBPool) -> Result<Vec<(String, String)>, Error> {
-    let mut conn = pool.get().await?;
-    let pending = post_queue::table
-        .filter(post_queue::completed_at.is_null())
-        .order_by(post_queue::received_at)
-        .select((post_queue::post_id, post_queue::event))
-        .load::<(String, Option<String>)>(&mut conn)
-        .await?;
-    Ok(pending
-        .into_iter()
-        .map(|(post_id, event)| (post_id, event.unwrap_or_default()))
-        .collect())
+    with_timeout(async {
+        let mut conn = pool.get().await?;
+        let pending = post_queue::table
+            .filter(post_queue::completed_at.is_null())
+            .order_by(post_queue::received_at)
+            .select((post_queue::post_id, post_queue::event))
+            .load::<(String, Option<String>)>(&mut conn)
+            .await?;
+        Ok(pending
+            .into_iter()
+            .map(|(post_id, event)| (post_id, event.unwrap_or_default()))
+            .collect())
+    })
+    .await
 }
 
 /// Forget posts that were completed so long ago that they'd be ignored for their age anyway

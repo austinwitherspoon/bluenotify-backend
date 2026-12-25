@@ -210,7 +210,7 @@ impl JetstreamListener {
         }
         HANDLED_MESSAGES_COUNTER.inc();
 
-        // Don't continue without having stored the post. If the database is down for long enough
+        // Don't continue without having stored the post. If the database is down or stuck for long enough
         // we'll get disconnected, and catch up from the last event once it's back.
         let post_id = post.post_id();
         let is_new = loop {

@@ -36,6 +36,10 @@ const OLDEST_POST_AGE: chrono::Duration = chrono::Duration::hours(2);
 /// How long work in progress gets to finish when shutting down
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long the last save of the checkpoint may take. Together with [`SHUTDOWN_TIMEOUT`] this has
+/// to be less than the `stop_grace_period` in docker-compose.yml.
+const FINAL_SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const SERVICE_ACCOUNT_PATH: &str = "./cert.json";
 
 /// Run the worker until `shutdown` is cancelled, or part of it fails.
@@ -124,7 +128,7 @@ async fn run_with(
         .await
         .is_ok()
     {
-        checkpoint.save().await?;
+        tokio::time::timeout(FINAL_SAVE_TIMEOUT, checkpoint.save()).await??;
     } else {
         // Keep the previous checkpoint, so whatever is unfinished gets replayed on startup
         warn!("{} tasks did not finish in time.", tracker.len());
