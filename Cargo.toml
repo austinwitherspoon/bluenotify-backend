@@ -9,6 +9,8 @@ axum = { version = "0.8.1", features = ["macros"] }
 axum-prometheus = "0.8.0"
 cached = "0.54.0"
 chrono = "0.4.40"
+# Only here to enable timeouts in the pool used by diesel-async
+deadpool = { version = "0.12", default-features = false, features = ["managed", "rt_tokio_1"] }
 diesel = { version = "2.2.8", features = ["postgres", "chrono"] }
 diesel-async = { version = "0.5.2", features = ["postgres", "deadpool"] }
 diesel-derive-enum = { version = "3.0.0-beta.1", features = ["postgres"] }
@@ -34,3 +36,6 @@ tracing-loki = "0.2.6"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 url = "2.5.4"
 yup-oauth2 = "9.0.0"
+
+[dev-dependencies]
+tokio = { version = "1.43.0", features = ["test-util"] }
