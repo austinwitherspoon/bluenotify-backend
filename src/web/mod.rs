@@ -176,10 +176,14 @@ async fn delete_notification(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
 
-    diesel::delete(notifications::dsl::notifications.find(notification_id))
-        .execute(&mut conn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    diesel::delete(
+        notifications::table
+            .find(notification_id)
+            .filter(notifications::user_id.eq(&fcm_token)),
+    )
+    .execute(&mut conn)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok("Success".to_string())
 }
@@ -658,4 +662,50 @@ pub async fn run(
         } => warn!("Open requests did not finish in time, shutting down anyway."),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::NewNotification;
+    use crate::test_support::TestDb;
+
+    #[tokio::test]
+    async fn only_deletes_own_notifications() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let pool = db.pool();
+        let mut conn = pool.get().await.unwrap();
+        let id = diesel::insert_into(notifications::table)
+            .values(NewNotification {
+                user_id: "owner".to_string(),
+                title: "title".to_string(),
+                body: "body".to_string(),
+                url: "url".to_string(),
+                image: None,
+            })
+            .returning(notifications::id)
+            .get_result::<i32>(&mut conn)
+            .await
+            .unwrap();
+        let state = AxumState {
+            pool: pool.clone(),
+            settings_changed: Arc::default(),
+            metric_handle: PrometheusMetricLayer::pair().1,
+            image_client: reqwest::Client::new(),
+        };
+
+        for (token, expected) in [("somebody else", 1), ("owner", 0)] {
+            delete_notification(State(state.clone()), Path((token.to_string(), id)))
+                .await
+                .unwrap();
+            let left = notifications::table
+                .count()
+                .get_result::<i64>(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(left, expected);
+        }
+    }
 }
