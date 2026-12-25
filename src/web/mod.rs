@@ -1,5 +1,5 @@
 use axum::extract::{MatchedPath, Path, State};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use axum::routing::{delete, get, post, Router};
 use axum::Json;
@@ -28,7 +28,9 @@ use crate::db::{
     User, UserAccount, UserSetting,
 };
 
+mod image;
 mod json;
+use image::proxy_post_image;
 use json::UserSettings;
 
 lazy_static! {
@@ -490,46 +492,6 @@ async fn notification_opened(
         })?;
 
     Ok("Success".to_string())
-}
-
-#[axum::debug_handler]
-async fn proxy_post_image(Path(url): Path<String>) -> Result<Response, StatusCode> {
-    info!("Proxying image: {}", url);
-
-    // verify that it's a bluesky url
-    if !url.starts_with("https://cdn.bsky.app") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let client = reqwest::Client::new();
-    let response = client
-        .get(&url)
-        .header("User-Agent", "BlueNotify Server")
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    if response.status() != StatusCode::OK {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let mut headers = HeaderMap::new();
-    for (key, value) in response.headers() {
-        headers.insert(key.clone(), value.clone());
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            "Content-Type",
-            headers
-                .get("Content-Type")
-                .unwrap_or(&"image/jpeg".parse().unwrap()),
-        )
-        .body(bytes.into())
-        .unwrap())
 }
 
 async fn metrics(State(AxumState { metric_handle, .. }): State<AxumState>) -> String {
