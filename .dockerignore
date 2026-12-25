@@ -1,0 +1,6 @@
+# Only allow what the build needs, to keep secrets and local data out of it
+*
+!Cargo.toml
+!Cargo.lock
+!migrations
+!src

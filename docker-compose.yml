@@ -1,17 +1,4 @@
-version: '3.8'
-
 services:
-  nats:
-    image: nats:latest
-    ports:
-      - "4222:4222"
-      - "8222:8222"
-    volumes:
-      - ./nats.conf:/nats.conf
-    restart: always
-    command: ["-js", "--config", "/nats.conf"]
-
-
   postgres:
     image: postgres:17
     environment:
@@ -22,90 +9,35 @@ services:
       - "5432:5432"
     volumes:
       - ./postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
     restart: always
 
-  firestore_reader:
-    build:
-      context: .
-      dockerfile: firestore_reader.Dockerfile
-    environment:
-      - NATS_HOST=nats://nats:4222
-      - BIND_FIRESTORE_READER=0.0.0.0:8000
-      - SETTINGS_COLLECTION=${SETTINGS_COLLECTION}
-      - GOOGLE_APPLICATION_CREDENTIALS=./cert.json
-      - GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT}
-      - RUST_LOG=info
-      - RUST_BACKTRACE=1
-      - SENTRY_DSN=${SENTRY_DSN}
-      - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
-    volumes:
-      - ./cert.json:/usr/src/app/cert.json
-    restart: unless-stopped
-    ports:
-      - "8001:8000"
-    depends_on:
-      - nats
-
-  jetstream_reader:
-    build:
-      context: .
-      dockerfile: jetstream_reader.Dockerfile
-    environment:
-      - NATS_HOST=nats://nats:4222
-      - BIND_JETSTREAM_READER=0.0.0.0:8000
-      - RUST_LOG=info
-      - RUST_BACKTRACE=1
-      - SENTRY_DSN=${SENTRY_DSN}
-      - LOKI_URL=${LOKI_URL}
-      - ENVIRONMENT=${ENVIRONMENT}
-      - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
-    restart: unless-stopped
-    ports:
-      - "8002:8000"
-    depends_on:
-      - nats
-      - firestore_reader
-
-  notifier:
-    build:
-      context: .
-      dockerfile: notifier.Dockerfile
-    environment:
-      - NATS_HOST=nats://nats:4222
-      - BIND_NOTIFIER=0.0.0.0:8000
-      - GOOGLE_APPLICATION_CREDENTIALS=./cert.json
-      - MOCK=${MOCK}
-      - RUST_LOG=info,notifier:debug
-      - RUST_BACKTRACE=1
-      - SENTRY_DSN=${SENTRY_DSN}
-      - LOKI_URL=${LOKI_URL}
-      - ENVIRONMENT=${ENVIRONMENT}
-      - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
-    volumes:
-      - ./cert.json:/usr/src/app/cert.json
-    restart: unless-stopped
-    ports:
-      - "8003:8000"
-    depends_on:
-      - nats
-      - firestore_reader
-      - jetstream_reader
-
-  web_server:
-    build:
-      context: .
-      dockerfile: web_server.Dockerfile
+  server:
+    build: .
     environment:
       - BIND_WEB=0.0.0.0:8000
-      - RUST_LOG=info,web_server:debug
+      - BIND_ADMIN=0.0.0.0:8002
+      - MOCK=${MOCK}
+      - RUST_LOG=info
       - RUST_BACKTRACE=1
       - SENTRY_DSN=${SENTRY_DSN}
       - LOKI_URL=${LOKI_URL}
       - ENVIRONMENT=${ENVIRONMENT}
       - DATABASE_URL=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
-      - NATS_HOST=nats://nats:4222
+    volumes:
+      - ./cert.json:/usr/src/app/cert.json
     restart: unless-stopped
+    # Give notifications that are being sent the time to finish
+    stop_grace_period: 30s
     ports:
+      # Web API
       - "8004:8000"
+      # Internal admin server, don't expose this to the internet
+      - "8002:8002"
     depends_on:
-      - notifier
+      postgres:
+        condition: service_healthy

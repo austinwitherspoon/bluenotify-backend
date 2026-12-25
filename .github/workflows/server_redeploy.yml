@@ -4,10 +4,7 @@ on:
   workflow_dispatch:
   workflow_run:
     workflows:
-        - Publish Notifier Docker Container
-        - Publish Web Server Docker Container
-        - Publish Jetstream Reader Docker Container
-        - Publish Firestore Reader Docker Container
+        - Publish Server Docker Container
     types:
       - completed
     branches:
