@@ -624,7 +624,7 @@ pub async fn run(
     settings_changed: Arc<Notify>,
     shutdown: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let pool = get_pool()?;
+    let pool = get_pool(None)?;
 
     match pool.get().await {
         Ok(mut conn) => {

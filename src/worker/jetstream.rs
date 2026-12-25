@@ -77,6 +77,8 @@ pub struct JetstreamListener {
     pub notifier: Arc<Notifier>,
     pub checkpoint: Arc<Checkpoint>,
     pub pool: DBPool,
+    /// Only used to store posts, so that other work can't hold up reading events
+    pub queue_pool: DBPool,
     pub tracker: TaskTracker,
     pub shutdown: CancellationToken,
 }
@@ -224,7 +226,7 @@ impl JetstreamListener {
         // we'll get disconnected, and catch up from the last event once it's back.
         let post_id = post.post_id();
         let is_pending = loop {
-            match queue::enqueue(&self.pool, &post_id, text).await {
+            match queue::enqueue(&self.queue_pool, &post_id, text).await {
                 Ok(is_pending) => break is_pending,
                 Err(e) => {
                     error!("Error storing post {}: {:?}", post_id, e);

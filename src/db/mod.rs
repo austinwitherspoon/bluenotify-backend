@@ -35,12 +35,18 @@ pub async fn with_timeout<T>(
         .map_err(|_| "Database query timed out")?
 }
 
-/// Connect to postgres and get a pool
-pub fn get_pool() -> Result<DBPool, Box<dyn std::error::Error + Send + Sync>> {
+/// Connect to postgres and get a pool. By default its size depends on the number of CPUs.
+pub fn get_pool(
+    max_size: Option<usize>,
+) -> Result<DBPool, Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!("Connecting to database...");
     let pg_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pg_config = AsyncDieselConnectionManager::<diesel_async::AsyncPgConnection>::new(&pg_url);
-    let pg_pool = Pool::builder(pg_config)
+    let mut builder = Pool::builder(pg_config);
+    if let Some(max_size) = max_size {
+        builder = builder.max_size(max_size);
+    }
+    let pg_pool = builder
         .runtime(Runtime::Tokio1)
         .timeouts(Timeouts {
             wait: Some(POOL_WAIT_TIMEOUT),

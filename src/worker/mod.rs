@@ -19,6 +19,7 @@ mod admin;
 mod checkpoint;
 mod fcm;
 mod follows;
+mod history;
 mod jetstream;
 mod notifier;
 mod queue;
@@ -33,6 +34,9 @@ use watched::WatchedUsers;
 /// Ignore posts older than this, nobody wants to be notified about them anymore
 const OLDEST_POST_AGE: chrono::Duration = chrono::Duration::hours(2);
 
+/// The listener stores one post at a time
+const LISTENER_POOL_SIZE: usize = 1;
+
 /// How long work in progress gets to finish when shutting down
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -44,7 +48,8 @@ const SERVICE_ACCOUNT_PATH: &str = "./cert.json";
 
 /// Run the worker until `shutdown` is cancelled, or part of it fails.
 pub async fn run(settings_changed: Arc<Notify>, shutdown: CancellationToken) -> Result<(), Error> {
-    let pool = get_pool()?;
+    let pool = get_pool(None)?;
+    let listener_pool = get_pool(Some(LISTENER_POOL_SIZE))?;
 
     let mock = env_var("MOCK").is_some_and(|mock| mock.eq_ignore_ascii_case("true"));
     let fcm_client = if mock {
@@ -56,6 +61,7 @@ pub async fn run(settings_changed: Arc<Notify>, shutdown: CancellationToken) -> 
 
     run_with(
         pool,
+        listener_pool,
         fcm_client,
         jetstream::URLS.map(str::to_string).to_vec(),
         env_var("BIND_ADMIN").unwrap_or("0.0.0.0:8002".to_string()),
@@ -67,6 +73,7 @@ pub async fn run(settings_changed: Arc<Notify>, shutdown: CancellationToken) -> 
 
 async fn run_with(
     pool: DBPool,
+    listener_pool: DBPool,
     fcm_client: Option<FcmClient>,
     jetstream_urls: Vec<String>,
     admin_address: String,
@@ -96,6 +103,7 @@ async fn run_with(
     ));
     tasks.spawn(checkpoint::save_forever(checkpoint.clone()));
     tasks.spawn(queue::prune_forever(pool.clone()));
+    tasks.spawn(history::prune_forever(pool.clone()));
     tasks.spawn(admin::serve(admin_address, pool.clone()));
     tasks.spawn(
         JetstreamListener {
@@ -104,6 +112,7 @@ async fn run_with(
             notifier,
             checkpoint: checkpoint.clone(),
             pool,
+            queue_pool: listener_pool,
             tracker: tracker.clone(),
             shutdown: shutdown.clone(),
         }
@@ -246,6 +255,7 @@ mod tests {
         let (jetstream_url, mut requests) = start_fake_jetstream(events).await;
         let shutdown = CancellationToken::new();
         let worker = tokio::spawn(run_with(
+            db.pool(),
             db.pool(),
             Some(FcmClient::for_tests(fcm_url).await),
             vec![jetstream_url],
