@@ -46,6 +46,10 @@ If either thread stops, the whole process exits so it can be restarted.
 | `SENTRY_DSN` | Report errors to Sentry |
 | `LOKI_URL`, `ENVIRONMENT` | Send logs to Loki, labelled with the environment |
 
+The compose files only make Postgres and the internal server available on the machine itself. To reach
+them from elsewhere, set `INTERNAL_BIND_ADDRESS` in `.env` to an address on a private network, like the
+one of a VPN. Neither should be reachable from the internet.
+
 Unless `MOCK` is enabled, the Google Cloud service account used for FCM has to be saved to `cert.json`.
 
 ## Upgrading from the separate servers
