@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info};
 
+use super::jetstream::CURSOR_REWIND_US;
 use crate::db::timestamp::SerializableTimestamp;
 use crate::db::{jetstream_checkpoints, with_timeout, DBPool};
 use crate::Error;
@@ -29,7 +30,9 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub async fn load(pool: DBPool) -> Result<Self, Error> {
+    /// Continue from the saved checkpoint. If there is none, start right after the event at
+    /// `initial`, or with live events.
+    pub async fn load(pool: DBPool, initial: Option<i64>) -> Result<Self, Error> {
         let time_us = with_timeout(async {
             let mut conn = pool.get().await?;
             let time_us = jetstream_checkpoints::table
@@ -44,9 +47,16 @@ impl Checkpoint {
 
         match time_us {
             Some(time_us) => info!("Resuming jetstream from checkpoint {}", time_us),
-            None => info!("No jetstream checkpoint, starting with live events."),
+            None => match initial {
+                Some(time_us) => info!("No jetstream checkpoint, starting after {}", time_us),
+                None => info!("No jetstream checkpoint, starting with live events."),
+            },
         }
-        let time_us = time_us.unwrap_or(0);
+        // Resuming goes back a bit from the checkpoint to be safe, as posts we already know are
+        // ignored. We don't know the posts from before `initial`, so make up for that.
+        let time_us = time_us
+            .or(initial.map(|time_us| time_us + CURSOR_REWIND_US + 1))
+            .unwrap_or(0);
         Ok(Self {
             pool,
             current: AtomicI64::new(time_us),
@@ -117,22 +127,22 @@ mod tests {
         let Some(db) = TestDb::create().await else {
             return;
         };
-        let checkpoint = Checkpoint::load(db.pool()).await.unwrap();
+        let checkpoint = Checkpoint::load(db.pool(), None).await.unwrap();
         assert_eq!(checkpoint.get(), None);
         checkpoint.save().await.unwrap();
-        assert_eq!(Checkpoint::load(db.pool()).await.unwrap().get(), None);
+        assert_eq!(Checkpoint::load(db.pool(), None).await.unwrap().get(), None);
 
         checkpoint.advance(1_739_074_582_960_891);
         checkpoint.advance(5);
-        assert_eq!(Checkpoint::load(db.pool()).await.unwrap().get(), None);
+        assert_eq!(Checkpoint::load(db.pool(), None).await.unwrap().get(), None);
         checkpoint.save().await.unwrap();
 
-        let restarted = Checkpoint::load(db.pool()).await.unwrap();
+        let restarted = Checkpoint::load(db.pool(), None).await.unwrap();
         assert_eq!(restarted.get(), Some(1_739_074_582_960_891));
         restarted.advance(1_739_074_582_960_892);
         restarted.save().await.unwrap();
         assert_eq!(
-            Checkpoint::load(db.pool()).await.unwrap().get(),
+            Checkpoint::load(db.pool(), None).await.unwrap().get(),
             Some(1_739_074_582_960_892)
         );
 
@@ -142,8 +152,24 @@ mod tests {
         restarted.advance(1_739_074_582_970_000);
         restarted.save().await.unwrap();
         assert_eq!(
-            Checkpoint::load(db.pool()).await.unwrap().get(),
+            Checkpoint::load(db.pool(), None).await.unwrap().get(),
             Some(1_739_074_582_960_000)
         );
+    }
+
+    #[tokio::test]
+    async fn initial_position_is_only_used_without_checkpoint() {
+        let Some(db) = TestDb::create().await else {
+            return;
+        };
+        let initial = 1_739_074_582_960_891;
+        let checkpoint = Checkpoint::load(db.pool(), Some(initial)).await.unwrap();
+        assert_eq!(checkpoint.get().unwrap() - CURSOR_REWIND_US, initial + 1);
+
+        let later = initial + 60_000_000;
+        checkpoint.advance(later);
+        checkpoint.save().await.unwrap();
+        let restarted = Checkpoint::load(db.pool(), Some(initial)).await.unwrap();
+        assert_eq!(restarted.get(), Some(later));
     }
 }

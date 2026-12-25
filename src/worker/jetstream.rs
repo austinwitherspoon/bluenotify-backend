@@ -32,7 +32,7 @@ pub const URLS: [&str; 4] = [
 
 /// How far before the checkpoint to resume. We may end up on a different server than before,
 /// and their timestamps for the same event differ slightly.
-const CURSOR_REWIND_US: i64 = 5_000_000;
+pub const CURSOR_REWIND_US: i64 = 5_000_000;
 
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
