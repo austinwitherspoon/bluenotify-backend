@@ -48,6 +48,19 @@ jobs:
           SSH_KEY: ${{ secrets.MAIN_BLUENOTIFY_SERVER_KEY }}
           SSH_HOST: ${{ secrets.MAIN_BLUENOTIFY_SERVER }}
 
+      - name: Wait for the server to be reachable
+        # NetBird only sets up the tunnel once it's used, so the first connections can fail
+        run: |
+          for attempt in {1..12}; do
+            if ssh -o BatchMode=yes -o ConnectTimeout=10 prod true; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed, trying again"
+            sleep 5
+          done
+          echo "Could not connect to the server" >&2
+          exit 1
+
       - name: Start the server
         # Stop containers of services that no longer exist. They'd keep running otherwise, and could
         # hold on to ports we need.
